@@ -18,7 +18,7 @@ uClibc it is about 350K and runs on almost any Linux with X.
 
 Requirements: a C compiler (gcc 3.4 or newer), make, and the X11, Xext and
 Xrender development files. Everything else (libdvdcss, libdvdread,
-libmpeg2, liba52, tinyalsa) is included in this repository.
+mpeg12dec, ac3stereo, tinyalsa) is included in this repository.
 
     make
 
@@ -33,6 +33,7 @@ Useful variables (on the make command line):
     make STATIC=-static                                              # force a static binary
     make LIB_CFLAGS="..." LIB_LDFLAGS="..."                          # library flags
     make X11_LIBS="-lXrender -lXext -lX11 -lxcb -lXau -lXdmcp"       # custom X11 link line
+    make MPEG12_OPT=-Os                                              # smallest video decoder instead of a faster one (about 10 KB)
     make SMALL_FONTS=1                                               # only the 6x13 font (about 17 KB smaller)
 
 The help screen and messages are drawn with fonts built into the program
@@ -137,8 +138,8 @@ The bundled libraries keep their own licenses:
 |---|---|
 | libdvdcss 1.4.3 | GPL-2.0-or-later |
 | libdvdread 5.0.3 | GPL-2.0-or-later |
-| libmpeg2 0.5.1 | GPL-2.0-or-later |
-| liba52 (a52dec) 0.8.0 | GPL-2.0-or-later |
+| mpeg12dec (`mpeg12dec/`), MPEG-1/2 video | zlib |
+| ac3stereo (`ac3stereo/`), AC-3 sound | zlib |
 | tinyalsa (`audio/pcm.c`, `audio/pcm.h`, `audio/asoundlib.h`), Copyright 2011 The Android Open Source Project | BSD-3-Clause (see the file headers) |
 | xbmfont (`xbmfont/`) | zlib; its fonts (X11 misc-fixed) are public domain |
 
@@ -152,8 +153,6 @@ builds also include uClibc (LGPL-2.1) and the X11 client libraries
 
 - The libdvdcss and libdvdread developers (now maintained by VideoLAN) for
   reading and decrypting DVDs
-- Aaron Holtzman, Michel Lespinasse and the other libmpeg2 and liba52
-  contributors for the MPEG-2 video and AC3 audio decoders
 - The Android Open Source Project for tinyalsa
 - The uClibc developers for a C library small enough for a tiny static player
 - The X.Org and XFree86 projects for X11, MIT-SHM and XRender

@@ -62,17 +62,12 @@ endif
 
 DVDCSS_DIR  = libdvdcss-1.4.3
 DVDREAD_DIR = libdvdread-5.0.3
-MPEG2_DIR   = libmpeg2-0.5.1
-A52_DIR     = a52dec-0.8.0
 
 DVDCSS_A       = $(DVDCSS_DIR)/.libs/libdvdcss.a
 DVDREAD_A      = $(DVDREAD_DIR)/.libs/libdvdread.a
-MPEG2_A        = $(MPEG2_DIR)/libmpeg2/.libs/libmpeg2.a
-MPEG2CONVERT_A = $(MPEG2_DIR)/libmpeg2/convert/.libs/libmpeg2convert.a
-A52_A          = $(A52_DIR)/liba52/.libs/liba52.a
 
 # link order matters for static archives: users before providers
-LIB_ARCHIVES = $(DVDREAD_A) $(DVDCSS_A) $(MPEG2CONVERT_A) $(MPEG2_A) $(A52_A)
+LIB_ARCHIVES = $(DVDREAD_A) $(DVDCSS_A)
 
 LIB_CFLAGS  ?= -pipe -Os -Wall -D_BSD_SOURCE -D_GNU_SOURCE -D__KERNEL_STRICT_NAMES \
                -ffunction-sections -fdata-sections
@@ -97,7 +92,7 @@ LIB_STAMP      = .minidvd-configured
 # minidvd
 # ---------------------------------------------------------------------------
 
-SRCS = minidvd.c audio/audio.c audio/pcm.c
+SRCS = minidvd.c audio/audio.c audio/pcm.c mpeg12dec/mpeg12dec.c ac3stereo/ac3stereo.c
 
 # audio/audio.c: backends + tinyalsa buffer geometry used by minidvd
 # (period 4096 frames x 4, start after 8192 frames, stop below 16384)
@@ -107,11 +102,16 @@ AUDIO_CFLAGS = -DAUDIO_HAVE_TINYALSA -DAUDIO_HAVE_OSS \
 
 OBJS= $(SRCS:.c=.o)
 
+# The video decoder is most of the work and plain C: -O2 instead of -Os makes
+# it about a quarter faster for some 10 KB. (make MPEG12_OPT=-Os: smallest)
+MPEG12_OPT ?= -O2
+mpeg12dec/mpeg12dec.o: CFLAGS += $(MPEG12_OPT)
+
 
 TARGET = minidvd
 
 CFLAGS += -Wall -Wunused -std=gnu99 -I./$(DVDREAD_DIR)/src -I./ \
-		-I./$(MPEG2_DIR)/include -I./$(A52_DIR)/include -I./audio -I./xbmfont \
+		-I./mpeg12dec -I./ac3stereo -I./audio -I./xbmfont \
 		-Os -ffunction-sections -fdata-sections -Wno-deprecated-declarations \
 		-ffast-math -fno-math-errno \
 		$(AUDIO_CFLAGS) $(EXTRA_CFLAGS)
@@ -134,8 +134,7 @@ $(TARGET): $(OBJS) $(LIB_ARCHIVES)
 	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS) $(LDLIBS)
 
 # library headers must be in place (and configured) before compiling
-$(OBJS): | $(DVDCSS_DIR)/$(LIB_STAMP) $(DVDREAD_DIR)/$(LIB_STAMP) \
-           $(MPEG2_DIR)/$(LIB_STAMP) $(A52_DIR)/$(LIB_STAMP)
+$(OBJS): | $(DVDCSS_DIR)/$(LIB_STAMP) $(DVDREAD_DIR)/$(LIB_STAMP)
 
 libs: $(LIB_ARCHIVES)
 
@@ -166,33 +165,12 @@ $(DVDREAD_DIR)/$(LIB_STAMP): $(DVDREAD_DIR)/$(LIB_STAMP_SIG) $(DVDCSS_DIR)/$(LIB
 $(DVDREAD_A): $(DVDREAD_DIR)/$(LIB_STAMP) $(DVDCSS_A) FORCE
 	$(MAKE) -C $(DVDREAD_DIR) $(NO_AUTOTOOLS) libdvdread.la
 
-# --- libmpeg2 + libmpeg2convert ---------------------------------------------
-
-$(MPEG2_DIR)/$(LIB_STAMP): $(MPEG2_DIR)/$(LIB_STAMP_SIG)
-	cd $(MPEG2_DIR) && $(CONFIGURE) --disable-sdl --without-x
-	touch $@
-
-$(MPEG2_A): $(MPEG2_DIR)/$(LIB_STAMP) FORCE
-	$(MAKE) -C $(MPEG2_DIR)/libmpeg2 $(NO_AUTOTOOLS)
-
-# built by the same sub-make as libmpeg2.a (one recipe, safe with -j)
-$(MPEG2CONVERT_A): $(MPEG2_A) ;
-
-# --- liba52 -------------------------------------------------------------------
-
-$(A52_DIR)/$(LIB_STAMP): $(A52_DIR)/$(LIB_STAMP_SIG)
-	cd $(A52_DIR) && $(CONFIGURE)
-	touch $@
-
-$(A52_A): $(A52_DIR)/$(LIB_STAMP) FORCE
-	$(MAKE) -C $(A52_DIR)/liba52 $(NO_AUTOTOOLS)
-
 # ---------------------------------------------------------------------------
 
 # unit test: title map (cells/chapters) built from in-memory IFO tables
 test-ifo: $(LIB_ARCHIVES)
 	$(CC) $(CFLAGS) -Wno-pointer-sign -o tests/ifo_map_test tests/ifo_map_test.c \
-		audio/audio.c audio/pcm.c $(LDLIBS)
+		$(filter-out minidvd.c,$(SRCS)) $(LDLIBS)
 	./tests/ifo_map_test
 
 install: $(TARGET)
@@ -203,12 +181,12 @@ clean:
 	rm -f $(TARGET) $(OBJS) tests/ifo_map_test
 
 libs-clean:
-	for d in $(DVDCSS_DIR) $(DVDREAD_DIR) $(MPEG2_DIR) $(A52_DIR); do \
+	for d in $(DVDCSS_DIR) $(DVDREAD_DIR); do \
 		if [ -f $$d/Makefile ]; then $(MAKE) -C $$d $(NO_AUTOTOOLS) clean; fi; \
 	done
 
 distclean: clean
-	for d in $(DVDCSS_DIR) $(DVDREAD_DIR) $(MPEG2_DIR) $(A52_DIR); do \
+	for d in $(DVDCSS_DIR) $(DVDREAD_DIR); do \
 		if [ -f $$d/Makefile ]; then $(MAKE) -C $$d $(NO_AUTOTOOLS) distclean; fi; \
 		rm -f $$d/$(LIB_STAMP) $$d/$(LIB_STAMP_SIG); \
 	done

@@ -72,10 +72,8 @@
 #include <dvdread/ifo_read.h>
 #include <dvdread/nav_read.h>
 
-#include <mpeg2.h>
-#include <mpeg2convert.h>
-
-#include <a52.h>
+#include "mpeg12dec.h"	//mpeg12dec/: MPEG-1/2 video
+#include "ac3stereo.h"	//ac3stereo/: AC-3 to 16-bit stereo
 
 #include "audio.h"	//audio/audio.c: tinyalsa + OSS
 
@@ -120,8 +118,9 @@ static void on_sigint(int s) { (void)s; sigint_received = 1; }
 static void audio_feed(uint8_t *data, int len, void *opaque);
 
 //state globals
-static mpeg2dec_t *mpeg2 = NULL;
-static const mpeg2_info_t *info = NULL;
+static m12_dec *m12 = NULL;
+static uint8_t *frame_rgb = NULL;	// newest decoded picture, video_w x video_h xRGB
+static int frame_rgb_ok = 0;	// it holds a picture
 static dvd_file_t *vob = NULL;
 
 static uint32_t dvd_block;        // current read block
@@ -227,7 +226,7 @@ static struct spu_assembler spu_assemblers[MAX_SPU_STREAMS];
 static uint8_t ac3_buf[8192];
 static int ac3_len = 0;
 static int ac3_need = 0;
-static a52_state_t *a52;
+static ac3s_dec *ac3;
 
 //X11 globals
 static int video_x = 0;
@@ -1871,6 +1870,7 @@ static void ac3_reset(void) {
     ac3_need = 0;
     ac3_ptsq_n = 0;
     ac3_frame_pts = PTS_NONE;
+    ac3s_reset(ac3);
 }
 
 // Decoded audio waiting for room in the sound card (1 s, stereo s16).
@@ -1896,16 +1896,6 @@ static void aq_push(const int16_t *pcm, int frames) {
     }
 }
 
-static inline int16_t sample_to_s16(sample_t s) {
-#if defined(LIBA52_FIXED)
-    return s >> 15;
-#else
-    if (s > 1.0) s = 1.0;
-    if (s < -1.0) s = -1.0;
-    return (int16_t)(s * 32767.0);
-#endif
-}
-
 static void ac3_push(uint8_t *data, int len) {
     while (len > 0) {
         // Sync search
@@ -1929,8 +1919,7 @@ static void ac3_push(uint8_t *data, int len) {
         if (ac3_len < 7) { return;}
         // Determine frame size
         if (ac3_need == 0) {
-            int flags, rate, br;
-            int sz = a52_syncinfo(ac3_buf, &flags, &rate, &br);
+            int sz = ac3s_sync(ac3_buf, NULL, NULL);
             if (sz <= 0 || sz > (int)sizeof(ac3_buf)) {
                 // false sync — restart
                 ac3_len = 0;
@@ -1950,17 +1939,8 @@ static void ac3_push(uint8_t *data, int len) {
         ac3_in_pos += copy;
         // Full frame ready
         if (ac3_len == ac3_need) {
-			int flags, rate, bitrate;
-			int ret = a52_syncinfo(ac3_buf, &flags, &rate, &bitrate);
-			if (ret < 0) {
-				fprintf(stderr, "AC3 frame: a52_syncinfo failed\n");
-				ac3_len = 0;
-				ac3_need = 0;
-				continue;
-			}
             ac3_frame_pts = ac3_pts_lookup(ac3_frame_pos);
             audio_feed(ac3_buf, ac3_need, NULL);
-         //   fprintf(stderr, "AC3 sync: frame_len=%d rate=%d bitrate=%d\n", ac3_need, rate, bitrate);
             ac3_len = 0;
             ac3_need = 0;
         }
@@ -2179,41 +2159,16 @@ static void audio_feed(uint8_t *data, int len, void *opaque) {
 		}
 	}
 	if (ac3_frame_pts != PTS_NONE) { aq_end_pts = ac3_frame_pts;}
-    int flags = A52_STEREO;
-    sample_t level = 1.0;
-    sample_t bias = 0.0;
-    
-    if (a52_frame(a52, data, &flags, &level, bias) < 0) { return;}
-    for (int i = 0; i < 6; i++) {
-        if (a52_block(a52) < 0) { break;}
-        sample_t *s = a52_samples(a52);
-        int16_t pcm[512];
-        sample_t vol = audio_muted ? 0.0f : (sample_t)audio_volume_internal * 0.01f;
-        for (int j = 0; j < 256; j++) {
-			sample_t l   = s[j + 0*256]; // Left
-			sample_t r   = s[j + 1*256]; // Right
-			sample_t c   = s[j + 2*256]; // Center
-			sample_t lfe = s[j + 3*256]; // LFE
-			sample_t sl  = s[j + 4*256]; // Surround L
-			sample_t sr  = s[j + 5*256]; // Surround R
-			// simple stereo downmix
-#if defined(LIBA52_FIXED)			
-			left  = l + (c >> 1) + (sl >> 1) + (lfe >> 2);
-			right  = l + (c >> 1) + (sr >> 1) + (lfe >> 2);
-#else
-			sample_t left  = (l + c/2 + sl/2 + lfe/4) * 0.5;
-			sample_t right = (r + c/2 + sr/2 + lfe/4) * 0.5;
-#endif
-			left  *= vol;
-			right *= vol;
-			pcm[j*2+0] = sample_to_s16(left);
-			pcm[j*2+1] = sample_to_s16(right);
-
-        }
-        int frames = 256;  // a52 always outputs 256 PCM frames per block
-        aq_push(pcm, frames);
-        if (aq_end_pts != PTS_NONE) { aq_end_pts += (int64_t)frames * PTS_HZ / audio_rate;}
+    static int16_t pcm[2 * AC3S_SAMPLES];
+    int frames = ac3s_decode(ac3, data, len, pcm);
+    int vol = audio_muted ? 0 : audio_volume_internal;
+    if (frames <= 0) { return;}
+    if (vol != 100) {
+        for (int j = 0; j < frames * 2; j++)
+            pcm[j] = (int16_t)(pcm[j] * vol / 100);
     }
+    aq_push(pcm, frames);
+    if (aq_end_pts != PTS_NONE) { aq_end_pts += (int64_t)frames * PTS_HZ / audio_rate;}
 }
 
 // Compressed video waiting for the decoder: one slot per PES payload, with
@@ -2388,8 +2343,7 @@ static void demux_ps(uint8_t *buf, int len) {
 // ------------------ DVD ------------------
 
 static void redraw(void) {
-    // display_fbuf is NULL right after a new sequence (old buffers freed)
-    if (!have_frame || !ximg || !info->display_fbuf) {return;}
+    if (!have_frame || !ximg || !frame_rgb_ok) {return;}	// none yet in this size
     
     // decide destination size
     dst_w = scale_video ? win_w : video_w;
@@ -2397,7 +2351,7 @@ static void redraw(void) {
     // center
     int dx = (win_w - dst_w) / 2;
     int dy = (win_h - dst_h) / 2;
-    const uint8_t *src = info->display_fbuf->buf[0];
+    const uint8_t *src = frame_rgb;
     if (shm_put_pending) {                // previous frame still being read?
         int64_t w0 = now_us();
         XSync(dpy, False);
@@ -2460,20 +2414,22 @@ static void redraw(void) {
 
 static uint8_t buf[2048];
 
-// New sequence header. libmpeg2 restarts its decoder (and switches the RGB
-// conversion off) when the picture size/format changes or after a sequence
-// end code, so the conversion must be set up again every time, as in
-// libmpeg2's own sample player. Without it frames come out as raw YUV,
-// which shows as a 4x4 grid of small pictures and reads past the buffer.
-static int rgb_ok = 0;                    // display buffers are RGB32
-
+// New or changed sequence header. All pictures of the old size have been given
+// out by now, so the picture buffer can change.
 static void new_sequence(void) {
-    int new_w = info->sequence->width;
-    int new_h = info->sequence->height;
-    rgb_ok = mpeg2_convert(mpeg2, mpeg2convert_rgb32, NULL) == 0;
-    if (!rgb_ok)
-        fprintf(stderr, "Video: unsupported picture format %dx%d (no RGB conversion)\n",
-                new_w, new_h);
+    const m12_seq *seq = m12_sequence(m12);
+    int new_w = seq->width;
+    int new_h = seq->height;
+    if (!seq->decodable) {
+        fprintf(stderr, "Video: unsupported picture format %dx%d\n", new_w, new_h);
+        return;
+    }
+    if (!frame_rgb || new_w != video_w || new_h != video_h) {
+        uint8_t *p = realloc(frame_rgb, (size_t)new_w * new_h * 4);
+        if (!p) { fprintf(stderr, "Video: out of memory\n"); running = 0; return; }
+        frame_rgb = p;
+        frame_rgb_ok = 0;
+    }
     if (new_w != video_w || new_h != video_h) {
         fprintf(stderr, "Video: %dx%d\n", new_w, new_h);
         video_w = new_w;
@@ -2675,59 +2631,54 @@ static int need_more_data(void) {
     return 1;
 }
 
-// Decode until the next picture is ready for display (kept in libmpeg2's
-// display buffer until shown). Returns 0 if more data is needed.
+// Decode until the next picture is ready for display (kept in frame_rgb until
+// shown). Returns 0 if more data is needed.
 static int decode_next_frame(void) {
     for (;;) {
-        int state = mpeg2_parse(mpeg2);
-        switch (state) {
-        case STATE_BUFFER:
+        const m12_seq *seq;
+        const m12_frame *f;
+        switch (m12_next(m12)) {
+        case M12_MORE:
             if (vq_feeding) {                // previous slot fully consumed
                 vq_tail = (vq_tail + 1) % VQ_SLOTS;
                 vq_count--;
                 vq_feeding = 0;
             }
             if (vq_count == 0) return 0;
-            if (vq_pts[vq_tail] != PTS_NONE)
-                mpeg2_tag_picture(mpeg2, (uint32_t)vq_pts[vq_tail],
-                                  (uint32_t)(vq_pts[vq_tail] >> 32));
-            mpeg2_buffer(mpeg2, vq_data[vq_tail], vq_data[vq_tail] + vq_len[vq_tail]);
+            m12_feed(m12, vq_data[vq_tail], vq_len[vq_tail],
+                     vq_pts[vq_tail] == PTS_NONE ? M12_NO_PTS : vq_pts[vq_tail]);
             vq_feeding = 1;
             break;
-        case STATE_SEQUENCE:
+        case M12_SEQUENCE:
             new_sequence();
+            if (!running) return 0;
             break;
-        case STATE_SLICE:
-        case STATE_END:
-        case STATE_INVALID_END:               // last picture before a new sequence
-            // one finished picture per STATE_SLICE/STATE_END; B-frames all
-            // share one buffer, so display_fbuf must not be used to detect
-            // "new picture" (that skipped every second B-frame)
-            if (info->display_fbuf && info->display_picture && rgb_ok) {
-                const mpeg2_picture_t *pic = info->display_picture;
-                if (info->sequence && info->sequence->frame_period)
-                    frame_dur = info->sequence->frame_period / 300;   // 27 MHz -> 90 kHz
-                const mpeg2_picture_t *pic2 = info->display_picture_2nd;
-                // field-coded video: the frame's two fields come as two
-                // pictures (nb_fields 1 each); the second field may carry the tag
-                unsigned int fields = pic->nb_fields + (pic2 ? pic2->nb_fields : 0);
-                if (!(pic->flags & PIC_FLAG_TAGS) && pic2 && (pic2->flags & PIC_FLAG_TAGS))
-                    pic = pic2;
-                if (pic->flags & PIC_FLAG_TAGS) {
-                    frame_pts = ((int64_t)pic->tag2 << 32) | pic->tag;
-                    if (vid_next_pts != PTS_NONE &&
-                        (frame_pts - vid_next_pts > PTS_HZ || vid_next_pts - frame_pts > PTS_HZ))
-                        frame_discont = 1;                            // e.g. cell change
-                } else {
-                    frame_pts = vid_next_pts;                         // extrapolate
-                }
-                if (frame_pts != PTS_NONE)
-                    vid_next_pts = frame_pts + frame_dur * fields / 2;
-                frame_ready = 1;
-                return 1;
+        case M12_FRAME:
+            seq = m12_sequence(m12);
+            f = m12_frame_get(m12);
+            if (seq->fps_num)
+                frame_dur = (int64_t)PTS_HZ * seq->fps_den / seq->fps_num;
+            if (f->pts != M12_NO_PTS) {
+                frame_pts = f->pts;
+                if (vid_next_pts != PTS_NONE &&
+                    (frame_pts - vid_next_pts > PTS_HZ || vid_next_pts - frame_pts > PTS_HZ))
+                    frame_discont = 1;                            // e.g. cell change
+            } else {
+                frame_pts = vid_next_pts;                         // extrapolate
             }
-            break;
-        default:
+            if (frame_pts != PTS_NONE)
+                vid_next_pts = frame_pts + frame_dur * f->fields / 2;
+            m12_to_rgb(m12, f, frame_rgb, video_w * 4, M12_BGRA32);
+            frame_rgb_ok = 1;
+            frame_ready = 1;
+            return 1;
+        case M12_ERROR:
+            fprintf(stderr, "Video: out of memory\n");
+            running = 0;
+            return 0;
+        case M12_END:                        // only after m12_flush(): not used
+            return 0;
+        default:                             // M12_PICTURE
             break;
         }
     }
@@ -2831,7 +2782,7 @@ static void av_reset(void) {
     vq_last_pts = PTS_NONE;
     vq_feeding = 0;
     frame_discont = 0;
-    mpeg2_reset(mpeg2, 0);
+    m12_reset(m12, 0);                    // go on at the next sequence header (every VOBU has one)
     frame_ready = 0;
     vid_next_pts = PTS_NONE;
     spu_pending_len = 0;
@@ -3100,7 +3051,8 @@ int main(int argc, char **argv) {
 #ifndef TEST_PLAIN_VOB
 	fprintf(stderr, "VOB size: %d blocks\n", total_blocks);
 #endif
-	mpeg2 = mpeg2_init();
+	m12 = m12_create();
+	if (!m12) { fprintf(stderr, "m12_create failed\n"); exit(1); }
 	{   // optional A/V fine tuning: + = show video later
 		const char *dl = getenv("MINIDVD_DEBUG");
 		const char *xs = getenv("MINIDVD_XSYNC");
@@ -3112,10 +3064,8 @@ int main(int argc, char **argv) {
 			fprintf(stderr, "A/V offset: %d ms\n", atoi(e));
 		}
 	}
-	info = mpeg2_info(mpeg2);   // RGB conversion: set up per sequence (new_sequence)
-    
-    a52 = a52_init(0);
-	if (!a52) { fprintf(stderr, "a52_init failed\n"); exit(1); }
+	ac3 = ac3s_create();
+	if (!ac3) { fprintf(stderr, "ac3s_create failed\n"); exit(1); }
 
     x11_init(720, 576);
     print_help(stderr);
@@ -3296,7 +3246,9 @@ int main(int argc, char **argv) {
 	XDestroyWindow(dpy, win);
 	XCloseDisplay(dpy);
 	audio_close();
-	a52_free(a52);
+	ac3s_destroy(ac3);
+	m12_destroy(m12);
+	free(frame_rgb);
 #ifdef TEST_PLAIN_VOB
     close(vob_fd);
 #else
