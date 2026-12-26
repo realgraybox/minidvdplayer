@@ -119,8 +119,14 @@ static void audio_feed(uint8_t *data, int len, void *opaque);
 
 //state globals
 static m12_dec *m12 = NULL;
-static uint8_t *frame_rgb = NULL;	// newest decoded picture, video_w x video_h xRGB
+static uint8_t *frame_rgb = NULL;	// picture on display (or next up), video_w x video_h xRGB
 static int frame_rgb_ok = 0;	// it holds a picture
+// Pictures decoded ahead. The decoder's work is uneven: a P picture and the B
+// picture after it are both needed for one frame, the next frames are cheap.
+// On slow machines the queue evens that out. (1.7 MB per slot for PAL)
+#define FQ_SLOTS 3
+static struct { uint8_t *rgb; int64_t pts; int discont; } fq[FQ_SLOTS];
+static int fq_tail = 0, fq_count = 0;
 static dvd_file_t *vob = NULL;
 
 static uint32_t dvd_block;        // current read block
@@ -2414,8 +2420,8 @@ static void redraw(void) {
 
 static uint8_t buf[2048];
 
-// New or changed sequence header. All pictures of the old size have been given
-// out by now, so the picture buffer can change.
+// New or changed sequence header. Called when all pictures of the old size have
+// been shown, so the picture buffers can change.
 static void new_sequence(void) {
     const m12_seq *seq = m12_sequence(m12);
     int new_w = seq->width;
@@ -2425,9 +2431,12 @@ static void new_sequence(void) {
         return;
     }
     if (!frame_rgb || new_w != video_w || new_h != video_h) {
-        uint8_t *p = realloc(frame_rgb, (size_t)new_w * new_h * 4);
-        if (!p) { fprintf(stderr, "Video: out of memory\n"); running = 0; return; }
-        frame_rgb = p;
+        for (int i = 0; i <= FQ_SLOTS; i++) {
+            uint8_t **b = i < FQ_SLOTS ? &fq[i].rgb : &frame_rgb;
+            uint8_t *p = realloc(*b, (size_t)new_w * new_h * 4);
+            if (!p) { fprintf(stderr, "Video: out of memory\n"); running = 0; return; }
+            *b = p;
+        }
         frame_rgb_ok = 0;
     }
     if (new_w != video_w || new_h != video_h) {
@@ -2631,12 +2640,26 @@ static int need_more_data(void) {
     return 1;
 }
 
-// Decode until the next picture is ready for display (kept in frame_rgb until
-// shown). Returns 0 if more data is needed.
-static int decode_next_frame(void) {
+static int seq_wait = 0;                 // new picture size, waiting for the old frames to be shown
+static int pic_type = 0;                 // picture whose slices come next, 0 = none
+static int64_t dec_cost[4];              // recent high of the time per step (us), by pic_type
+
+// Decode until a picture is ready for display and put it in the queue (which
+// must have room). With 'one', stop at the next picture's header even if there
+// is no frame yet, so that each call decodes at most one picture. Returns 1 for a new frame, 0 if it can't go on now
+// (more data is needed), -1 if stopped by 'one'.
+static int decode_next_frame(int one) {
     for (;;) {
         const m12_seq *seq;
         const m12_frame *f;
+        int64_t pts;
+        int slot;
+        if (seq_wait) {
+            if (fq_count || frame_ready) return 0;
+            seq_wait = 0;
+            new_sequence();
+            if (!running) return 0;
+        }
         switch (m12_next(m12)) {
         case M12_MORE:
             if (vq_feeding) {                // previous slot fully consumed
@@ -2650,38 +2673,74 @@ static int decode_next_frame(void) {
             vq_feeding = 1;
             break;
         case M12_SEQUENCE:
-            new_sequence();
-            if (!running) return 0;
+            seq_wait = 1;
+            break;
+        case M12_PICTURE:
+            pic_type = m12_type(m12) & 3;    // decoded by the next m12_next()
+            if (one) return -1;
             break;
         case M12_FRAME:
             seq = m12_sequence(m12);
             f = m12_frame_get(m12);
+            slot = (fq_tail + fq_count) % FQ_SLOTS;
+            fq[slot].discont = 0;
             if (seq->fps_num)
                 frame_dur = (int64_t)PTS_HZ * seq->fps_den / seq->fps_num;
             if (f->pts != M12_NO_PTS) {
-                frame_pts = f->pts;
+                pts = f->pts;
                 if (vid_next_pts != PTS_NONE &&
-                    (frame_pts - vid_next_pts > PTS_HZ || vid_next_pts - frame_pts > PTS_HZ))
-                    frame_discont = 1;                            // e.g. cell change
+                    (pts - vid_next_pts > PTS_HZ || vid_next_pts - pts > PTS_HZ))
+                    fq[slot].discont = 1;                         // e.g. cell change
             } else {
-                frame_pts = vid_next_pts;                         // extrapolate
+                pts = vid_next_pts;                               // extrapolate
             }
-            if (frame_pts != PTS_NONE)
-                vid_next_pts = frame_pts + frame_dur * f->fields / 2;
-            m12_to_rgb(m12, f, frame_rgb, video_w * 4, M12_BGRA32);
-            frame_rgb_ok = 1;
-            frame_ready = 1;
+            if (pts != PTS_NONE)
+                vid_next_pts = pts + frame_dur * f->fields / 2;
+            m12_to_rgb(m12, f, fq[slot].rgb, video_w * 4, M12_BGRA32);
+            fq[slot].pts = pts;
+            fq_count++;
+            pic_type = 0;
             return 1;
         case M12_ERROR:
             fprintf(stderr, "Video: out of memory\n");
             running = 0;
             return 0;
-        case M12_END:                        // only after m12_flush(): not used
+        default:                             // M12_END: only after m12_flush(), not used
             return 0;
-        default:                             // M12_PICTURE
-            break;
         }
     }
+}
+
+// The same, with the time it takes noted. Returns 1 if anything was decoded.
+static int decode_timed(int one) {
+    int type = pic_type;
+    int64_t t0 = now_us(), cost;
+    int got = decode_next_frame(one);
+    cost = now_us() - t0;
+    dbg.dec_frame += cost / 1000.0;
+    dbg.dec_sum += cost / 1000.0;
+    if (got && one)
+        dec_cost[type] = cost > dec_cost[type] ? cost : dec_cost[type] - (dec_cost[type] - cost) / 8;
+    return got != 0;
+}
+
+// While the next frame waits for its time ('us' from now): decode one more
+// picture for the queue, if that will likely be done by then.
+static int decode_ahead(int64_t us) {
+    return fq_count < FQ_SLOTS && us > dec_cost[pic_type] + 2000 && decode_timed(1);
+}
+
+// Take the next frame from the queue for display.
+static void next_frame(void) {
+    uint8_t *old = frame_rgb;
+    frame_rgb = fq[fq_tail].rgb;
+    fq[fq_tail].rgb = old;
+    frame_pts = fq[fq_tail].pts;
+    if (fq[fq_tail].discont) frame_discont = 1;
+    fq_tail = (fq_tail + 1) % FQ_SLOTS;
+    fq_count--;
+    frame_rgb_ok = 1;
+    frame_ready = 1;
 }
 
 static void show_frame(int64_t late) {
@@ -2727,6 +2786,7 @@ static void show_frame(int64_t late) {
                 fprintf(stderr, "DBG iv=%5.1f late=%5.1f draw=%5.1f dec=%5.1f rdmax=%5.1f "
                         "adly=%5d aq=%5d clk=%+6.1f\n", iv, late / 90.0, draw,
                         dbg.dec_frame, dbg.rd_frame_max, audio_get_delay(), aq_fill, dbg.clk_adj);
+            if (dbg.dec_frame > dbg.dec_max) dbg.dec_max = dbg.dec_frame;
             dbg.dec_frame = 0; dbg.rd_frame_max = 0; dbg.clk_adj = 0;
         }
     }
@@ -2762,7 +2822,7 @@ static void dbg_summary(void) {
             dbg.draw_sum / dbg.frames, dbg.draw_max, dbg.slow_draws,
             dbg.wait_sum / dbg.frames, dbg.wait_max);
     fprintf(stderr, "decode per frame (ms): avg %.1f max %.1f\n",
-            dbg.dec_sum / dbg.frames, dbg.dec_max);
+            dbg.dec_sum / (dbg.frames + dbg.drops), dbg.dec_max);
     fprintf(stderr, "disc reads: %ld blocks, slowest %.1f ms, >20ms: %ld, read errors %ld (%ld blocks skipped)\n",
             dbg.blocks, dbg.rd_max, dbg.slow_reads, dbg.read_errors, dbg.blocks_skipped);
     fprintf(stderr, "audio delay reported (frames): min %d max %d, starved %ld\n",
@@ -2784,6 +2844,8 @@ static void av_reset(void) {
     frame_discont = 0;
     m12_reset(m12, 0);                    // go on at the next sequence header (every VOBU has one)
     frame_ready = 0;
+    fq_tail = fq_count = 0;
+    seq_wait = pic_type = 0;
     vid_next_pts = PTS_NONE;
     spu_pending_len = 0;
     for (int i = 0; i < 0x20; i++) spu[i].active = 0;
@@ -2862,19 +2924,11 @@ static void playback_step(void) {
     }
     audio_pump();
 
-    // 2. decode one frame ahead
-    if (!frame_ready && dbg.level) {
-        int64_t d0 = now_us();
-        int got = decode_next_frame();
-        double ms = (now_us() - d0) / 1000.0;
-        dbg.dec_frame += ms;
-        if (got) {
-            dbg.dec_sum += dbg.dec_frame;
-            if (dbg.dec_frame > dbg.dec_max) dbg.dec_max = dbg.dec_frame;
-            busy = 1;
-        }
-    } else if (!frame_ready && decode_next_frame())
-        busy = 1;
+    // 2. get the next frame, decoding it now if none was decoded ahead
+    if (!frame_ready) {
+        if (fq_count == 0 && decode_timed(0)) busy = 1;
+        if (fq_count) { next_frame(); busy = 1; }
+    }
 
     // 3. subtitles
     if (spu_pending_len) {
@@ -2927,10 +2981,10 @@ static void playback_step(void) {
 #endif
                 frame_ready = 0;
                 busy = 1;
-            } else if (!busy) {
+            } else if (!busy && !decode_ahead(diff * 100 / 9)) {
                 sleep_us(diff * 100 / 9);
             }
-        } else if (!busy) {
+        } else if (!busy && !decode_ahead(40000)) {
             sleep_us(5000);
         }
     } else if (!busy) {
@@ -3249,6 +3303,7 @@ int main(int argc, char **argv) {
 	ac3s_destroy(ac3);
 	m12_destroy(m12);
 	free(frame_rgb);
+	for (int i = 0; i < FQ_SLOTS; i++) free(fq[i].rgb);
 #ifdef TEST_PLAIN_VOB
     close(vob_fd);
 #else
