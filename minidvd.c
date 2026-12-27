@@ -2641,15 +2641,23 @@ static int need_more_data(void) {
 }
 
 static int seq_wait = 0;                 // new picture size, waiting for the old frames to be shown
-static int pic_type = 0;                 // picture whose slices come next, 0 = none
-static int64_t dec_cost[4];              // recent high of the time per step (us), by pic_type
+static int frame_held = 0;               // the decoder gave a frame that is not converted yet
+static int64_t next_cost, rgb_cost;      // recent high of the time for one m12_next() / m12_to_rgb(), us
+
+static void cost_note(int64_t *high, int64_t t0) {
+    int64_t t = now_us() - t0;
+    *high = t > *high ? t : *high - (*high - t) / 16;
+}
 
 // Decode until a picture is ready for display and put it in the queue (which
-// must have room). With 'one', stop at the next picture's header even if there
-// is no frame yet, so that each call decodes at most one picture. Returns 1 for a new frame, 0 if it can't go on now
-// (more data is needed), -1 if stopped by 'one'.
-static int decode_next_frame(int one) {
+// must have room). With 'until' (a now_us() time, 0 = none) stop when the next
+// step would likely not be done by then. A step is one piece of data, about
+// 2 KB, so this can be in the middle of a picture: the next call goes on there.
+// Returns 1 for a new frame, 0 if more data is needed, -1 if out of time.
+static int decode_next_frame(int64_t until) {
     for (;;) {
+        int64_t t0;
+        int ev = M12_FRAME;
         const m12_seq *seq;
         const m12_frame *f;
         int64_t pts;
@@ -2660,7 +2668,13 @@ static int decode_next_frame(int one) {
             new_sequence();
             if (!running) return 0;
         }
-        switch (m12_next(m12)) {
+        t0 = now_us();
+        if (!frame_held) {
+            if (until && t0 + next_cost > until) return -1;
+            ev = m12_next(m12);
+            cost_note(&next_cost, t0);
+        }
+        switch (ev) {
         case M12_MORE:
             if (vq_feeding) {                // previous slot fully consumed
                 vq_tail = (vq_tail + 1) % VQ_SLOTS;
@@ -2676,10 +2690,11 @@ static int decode_next_frame(int one) {
             seq_wait = 1;
             break;
         case M12_PICTURE:
-            pic_type = m12_type(m12) & 3;    // decoded by the next m12_next()
-            if (one) return -1;
             break;
         case M12_FRAME:
+            t0 = now_us();
+            frame_held = until && t0 + rgb_cost > until;
+            if (frame_held) return -1;       // valid until the next m12_next()
             seq = m12_sequence(m12);
             f = m12_frame_get(m12);
             slot = (fq_tail + fq_count) % FQ_SLOTS;
@@ -2697,9 +2712,9 @@ static int decode_next_frame(int one) {
             if (pts != PTS_NONE)
                 vid_next_pts = pts + frame_dur * f->fields / 2;
             m12_to_rgb(m12, f, fq[slot].rgb, video_w * 4, M12_BGRA32);
+            cost_note(&rgb_cost, t0);
             fq[slot].pts = pts;
             fq_count++;
-            pic_type = 0;
             return 1;
         case M12_ERROR:
             fprintf(stderr, "Video: out of memory\n");
@@ -2711,23 +2726,22 @@ static int decode_next_frame(int one) {
     }
 }
 
-// The same, with the time it takes noted. Returns 1 if anything was decoded.
-static int decode_timed(int one) {
-    int type = pic_type;
-    int64_t t0 = now_us(), cost;
-    int got = decode_next_frame(one);
-    cost = now_us() - t0;
-    dbg.dec_frame += cost / 1000.0;
-    dbg.dec_sum += cost / 1000.0;
-    if (got && one)
-        dec_cost[type] = cost > dec_cost[type] ? cost : dec_cost[type] - (dec_cost[type] - cost) / 8;
-    return got != 0;
+// The same, with the time it takes noted for the debug summary
+static int decode_timed(int64_t until) {
+    int64_t t0 = now_us();
+    int got = decode_next_frame(until);
+    double ms = (now_us() - t0) / 1000.0;
+    dbg.dec_frame += ms;
+    dbg.dec_sum += ms;
+    return got;
 }
 
-// While the next frame waits for its time ('us' from now): decode one more
-// picture for the queue, if that will likely be done by then.
+// While the next frame waits for its time ('us' from now): decode ahead.
+// Returns 1 if it has used some of the time.
 static int decode_ahead(int64_t us) {
-    return fq_count < FQ_SLOTS && us > dec_cost[pic_type] + 2000 && decode_timed(1);
+    int64_t t0 = now_us();
+    if (fq_count >= FQ_SLOTS || us < 1000) return 0;
+    return decode_timed(t0 + us - 500) == 1 || now_us() - t0 > 500;
 }
 
 // Take the next frame from the queue for display.
@@ -2845,7 +2859,7 @@ static void av_reset(void) {
     m12_reset(m12, 0);                    // go on at the next sequence header (every VOBU has one)
     frame_ready = 0;
     fq_tail = fq_count = 0;
-    seq_wait = pic_type = 0;
+    seq_wait = frame_held = 0;
     vid_next_pts = PTS_NONE;
     spu_pending_len = 0;
     for (int i = 0; i < 0x20; i++) spu[i].active = 0;
@@ -2926,7 +2940,7 @@ static void playback_step(void) {
 
     // 2. get the next frame, decoding it now if none was decoded ahead
     if (!frame_ready) {
-        if (fq_count == 0 && decode_timed(0)) busy = 1;
+        if (fq_count == 0) decode_timed(0);
         if (fq_count) { next_frame(); busy = 1; }
     }
 
