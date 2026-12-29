@@ -147,6 +147,7 @@ libs: $(LIB_ARCHIVES)
 
 $(DVDCSS_DIR)/$(LIB_STAMP): $(DVDCSS_DIR)/$(LIB_STAMP_SIG)
 	cd $(DVDCSS_DIR) && $(CONFIGURE) ac_cv_func_dlopen=no
+	$(MAKE) -C $(DVDCSS_DIR) $(NO_AUTOTOOLS) clean
 	touch $@
 
 $(DVDCSS_A): $(DVDCSS_DIR)/$(LIB_STAMP) FORCE
@@ -159,6 +160,7 @@ $(DVDREAD_DIR)/$(LIB_STAMP): $(DVDREAD_DIR)/$(LIB_STAMP_SIG) $(DVDCSS_DIR)/$(LIB
 		$(CONFIGURE) --with-libdvdcss \
 		CSS_CFLAGS="-I$(CURDIR)/$(DVDCSS_DIR)/src" \
 		CSS_LIBS="-L$(CURDIR)/$(DVDCSS_DIR)/.libs -ldvdcss"
+		$(MAKE) -C $(DVDREAD_DIR) $(NO_AUTOTOOLS) clean
 	touch $@
 
 # libdvdread links against the bundled libdvdcss (CSS_LIBS): build that first
